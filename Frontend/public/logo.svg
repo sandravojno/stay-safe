@@ -1,0 +1,35 @@
+<svg width="350" height="350" viewBox="0 0 350 350" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- Shield shape - even larger -->
+  <path d="M 175 35 L 215 50 L 215 95 Q 215 120 175 140 Q 135 120 135 95 L 135 50 Z" 
+        stroke="#3B82F6" 
+        stroke-width="6" 
+        fill="none"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
+  
+  <!-- Checkmark inside shield - bolder -->
+  <path d="M 155 95 L 175 110 L 195 80" 
+        stroke="#3B82F6" 
+        stroke-width="7" 
+        fill="none"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
+  
+  <!-- STAYSAFE text - bolder and larger -->
+  <text x="175" y="200" 
+        font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" 
+        font-size="36" 
+        font-weight="900" 
+        fill="#3B82F6" 
+        text-anchor="middle"
+        letter-spacing="2.5px">STAYSAFE</text>
+  
+  <!-- STUDENT text - bolder and larger -->
+  <text x="175" y="245" 
+        font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" 
+        font-size="36" 
+        font-weight="900" 
+        fill="#3B82F6" 
+        text-anchor="middle"
+        letter-spacing="2.5px">STUDENT</text>
+</svg>

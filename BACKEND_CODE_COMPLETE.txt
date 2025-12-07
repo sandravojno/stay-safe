@@ -1,0 +1,1222 @@
+================================================================================
+                    STAYSAFE BACKEND - KOMPLETAN KOD
+================================================================================
+
+Ovaj dokument sadrži sve backend datoteke i kod za StaySafe aplikaciju.
+
+================================================================================
+1. SERVER.JS - Glavni Express API Server
+================================================================================
+
+import express from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import { ethers } from 'ethers';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+
+// Middleware
+const corsOptions = {
+  origin: process.env.FRONTEND_URL || 'http://localhost:5173',
+  credentials: true,
+  optionsSuccessStatus: 200
+};
+app.use(cors(corsOptions));
+app.use(express.json());
+
+// Initialize Web3 provider
+let provider;
+let contract;
+let contractAddress = process.env.CONTRACT_ADDRESS || '0x0000000000000000000000000000000000000000';
+
+// Initialize provider (use localhost for development, or configure for mainnet/testnet)
+try {
+  if (process.env.RPC_URL) {
+    provider = new ethers.JsonRpcProvider(process.env.RPC_URL);
+  } else {
+    // Default to localhost for development
+    provider = new ethers.JsonRpcProvider('http://localhost:8545');
+  }
+} catch (error) {
+  console.warn('Could not connect to blockchain provider. Running in simulation mode.');
+  provider = null;
+}
+
+// Load contract ABI
+let contractABI = [];
+try {
+  // Try to load from Hardhat artifacts first
+  const artifactPath = path.join(__dirname, 'artifacts', 'contracts', 'RentalAgreement.sol', 'RentalAgreement.json');
+  if (fs.existsSync(artifactPath)) {
+    const artifact = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
+    contractABI = artifact.abi;
+    console.log('✅ Loaded contract ABI from artifacts');
+  } else {
+    // Fallback to manual ABI if artifacts don't exist
+    console.log('⚠️  Artifacts not found, using manual ABI');
+    contractABI = [
+      "function createAgreement(address _student, address _landlord, uint256 _monthlyRent, uint256 _deposit, uint256 _startDate, uint256 _duration, string memory _propertyAddress, string memory _terms) external returns (uint256)",
+      "function payDeposit(uint256 _agreementId) external payable",
+      "function activateAgreement(uint256 _agreementId) external",
+      "function payRent(uint256 _agreementId) external payable",
+      "function returnDeposit(uint256 _agreementId) external",
+      "function cancelAgreement(uint256 _agreementId) external",
+      "function completeAgreement(uint256 _agreementId) external",
+      "function getAgreement(uint256 _agreementId) external view returns (uint256, address, address, uint256, uint256, uint256, uint256, uint256, uint8, bool, bool, string memory, string memory, uint256, uint256)",
+      "function getPayments(uint256 _agreementId) external view returns (tuple(uint256 agreementId, uint256 amount, uint256 timestamp, bool paid)[])",
+      "function getStudentAgreements(address _student) external view returns (uint256[])",
+      "function getLandlordAgreements(address _landlord) external view returns (uint256[])",
+      "function getContractBalance() external view returns (uint256)",
+      "event AgreementCreated(uint256 indexed agreementId, address indexed student, address indexed landlord, uint256 monthlyRent, uint256 deposit)",
+      "event DepositPaid(uint256 indexed agreementId, address indexed payer, uint256 amount)",
+      "event RentPaid(uint256 indexed agreementId, uint256 paymentIndex, uint256 amount, uint256 timestamp)",
+      "event AgreementStatusChanged(uint256 indexed agreementId, uint8 oldStatus, uint8 newStatus)"
+    ];
+  }
+} catch (error) {
+  console.warn('Could not load contract ABI. Running in simulation mode.');
+  console.warn('Error:', error.message);
+}
+
+// Initialize contract if provider is available
+if (provider && contractAddress !== '0x0000000000000000000000000000000000000000') {
+  try {
+    contract = new ethers.Contract(contractAddress, contractABI, provider);
+    console.log('Smart contract initialized at:', contractAddress);
+  } catch (error) {
+    console.warn('Could not initialize contract. Running in simulation mode.');
+    contract = null;
+  }
+}
+
+// In-memory storage for simulation mode
+let agreements = [];
+let payments = [];
+let agreementCounter = 0;
+
+// Helper function to convert wei to USDC (6 decimals)
+function weiToUSDC(wei) {
+  return ethers.formatUnits(wei, 6);
+}
+
+// Helper function to convert USDC to wei (6 decimals)
+function usdcToWei(usdc) {
+  return ethers.parseUnits(usdc.toString(), 6);
+}
+
+// Helper function to get agreement status name
+function getStatusName(status) {
+  const statuses = ['Pending', 'Active', 'Completed', 'Cancelled', 'Disputed'];
+  return statuses[status] || 'Unknown';
+}
+
+// API Routes
+
+// Health check
+app.get('/api/health', (req, res) => {
+  res.json({ 
+    status: 'ok', 
+    contractConnected: contract !== null,
+    contractAddress: contractAddress 
+  });
+});
+
+// Get contract info
+app.get('/api/contract/info', async (req, res) => {
+  try {
+    if (contract) {
+      const balance = await contract.getContractBalance();
+      res.json({
+        address: contractAddress,
+        balance: weiToUSDC(balance),
+        connected: true
+      });
+    } else {
+      res.json({
+        address: contractAddress,
+        balance: '0',
+        connected: false,
+        mode: 'simulation'
+      });
+    }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Create agreement
+app.post('/api/agreements', async (req, res) => {
+  try {
+    const { student, landlord, monthlyRent, deposit, startDate, duration, propertyAddress, terms, userAddress, privateKey } = req.body;
+
+    if (!student || !landlord || !monthlyRent || !startDate || !duration || !propertyAddress) {
+      return res.status(400).json({ error: 'Missing required fields' });
+    }
+
+    if (contract && userAddress && privateKey) {
+      // Real blockchain transaction
+      const wallet = new ethers.Wallet(privateKey, provider);
+      const contractWithSigner = contract.connect(wallet);
+      
+      const startTimestamp = Math.floor(new Date(startDate).getTime() / 1000);
+      const monthlyRentWei = usdcToWei(monthlyRent);
+      const depositWei = usdcToWei(deposit || 0);
+
+      const tx = await contractWithSigner.createAgreement(
+        student,
+        landlord,
+        monthlyRentWei,
+        depositWei,
+        startTimestamp,
+        duration,
+        propertyAddress,
+        terms || ''
+      );
+
+      const receipt = await tx.wait();
+      const agreementId = receipt.logs[0].args[0].toString();
+
+      res.json({
+        success: true,
+        agreementId,
+        transactionHash: receipt.hash
+      });
+    } else {
+      // Simulation mode
+      agreementCounter++;
+      const startTimestamp = Math.floor(new Date(startDate).getTime() / 1000);
+      const endTimestamp = startTimestamp + (duration * 30 * 24 * 60 * 60);
+
+      const agreement = {
+        id: agreementCounter,
+        student,
+        landlord,
+        monthlyRent: parseFloat(monthlyRent),
+        deposit: parseFloat(deposit || 0),
+        startDate: startTimestamp,
+        endDate: endTimestamp,
+        duration,
+        status: 'Pending',
+        depositPaid: false,
+        depositReturned: false,
+        propertyAddress,
+        terms: terms || '',
+        createdAt: Math.floor(Date.now() / 1000),
+        lastPaymentDate: 0
+      };
+
+      agreements.push(agreement);
+
+      res.json({
+        success: true,
+        agreementId: agreementCounter,
+        agreement,
+        mode: 'simulation'
+      });
+    }
+  } catch (error) {
+    console.error('Error creating agreement:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Get agreement by ID
+app.get('/api/agreements/:id', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+
+    if (contract) {
+      const agreementData = await contract.getAgreement(id);
+      const agreement = {
+        id: agreementData[0].toString(),
+        student: agreementData[1],
+        landlord: agreementData[2],
+        monthlyRent: weiToUSDC(agreementData[3]),
+        deposit: weiToUSDC(agreementData[4]),
+        startDate: agreementData[5].toString(),
+        endDate: agreementData[6].toString(),
+        duration: agreementData[7].toString(),
+        status: getStatusName(agreementData[8]),
+        depositPaid: agreementData[9],
+        depositReturned: agreementData[10],
+        propertyAddress: agreementData[11],
+        terms: agreementData[12],
+        createdAt: agreementData[13].toString(),
+        lastPaymentDate: agreementData[14].toString()
+      };
+      res.json(agreement);
+    } else {
+      const agreement = agreements.find(a => a.id === id);
+      if (!agreement) {
+        return res.status(404).json({ error: 'Agreement not found' });
+      }
+      res.json(agreement);
+    }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Get agreements for user
+app.get('/api/agreements/user/:address', async (req, res) => {
+  try {
+    const address = req.params.address.toLowerCase();
+
+    if (contract) {
+      const studentIds = await contract.getStudentAgreements(address);
+      const landlordIds = await contract.getLandlordAgreements(address);
+      const allIds = [...new Set([...studentIds, ...landlordIds])];
+
+      const agreementPromises = allIds.map(id => contract.getAgreement(id));
+      const agreementDataArray = await Promise.all(agreementPromises);
+
+      const agreementsList = agreementDataArray.map((data, index) => ({
+        id: data[0].toString(),
+        student: data[1],
+        landlord: data[2],
+        monthlyRent: weiToUSDC(data[3]),
+        deposit: weiToUSDC(data[4]),
+        startDate: data[5].toString(),
+        endDate: data[6].toString(),
+        duration: data[7].toString(),
+        status: getStatusName(data[8]),
+        depositPaid: data[9],
+        depositReturned: data[10],
+        propertyAddress: data[11],
+        terms: data[12],
+        createdAt: data[13].toString(),
+        lastPaymentDate: data[14].toString()
+      }));
+
+      res.json(agreementsList);
+    } else {
+      const userAgreements = agreements.filter(
+        a => a.student.toLowerCase() === address || a.landlord.toLowerCase() === address
+      );
+      res.json(userAgreements);
+    }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Pay deposit
+app.post('/api/agreements/:id/deposit', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+    const { userAddress, privateKey } = req.body;
+
+    if (!userAddress || !privateKey) {
+      return res.status(400).json({ error: 'User address and private key required' });
+    }
+
+    if (contract) {
+      const wallet = new ethers.Wallet(privateKey, provider);
+      const contractWithSigner = contract.connect(wallet);
+      const agreement = await contract.getAgreement(id);
+      const depositWei = agreement[4]; // deposit amount
+
+      const tx = await contractWithSigner.payDeposit(id, { value: depositWei });
+      const receipt = await tx.wait();
+
+      res.json({
+        success: true,
+        transactionHash: receipt.hash
+      });
+    } else {
+      const agreement = agreements.find(a => a.id === id);
+      if (!agreement) {
+        return res.status(404).json({ error: 'Agreement not found' });
+      }
+      if (agreement.student.toLowerCase() !== userAddress.toLowerCase()) {
+        return res.status(403).json({ error: 'Only student can pay deposit' });
+      }
+      agreement.depositPaid = true;
+      res.json({ success: true, mode: 'simulation' });
+    }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Activate agreement
+app.post('/api/agreements/:id/activate', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+    const { userAddress, privateKey } = req.body;
+
+    if (contract && userAddress && privateKey) {
+      const wallet = new ethers.Wallet(privateKey, provider);
+      const contractWithSigner = contract.connect(wallet);
+      const tx = await contractWithSigner.activateAgreement(id);
+      const receipt = await tx.wait();
+
+      res.json({
+        success: true,
+        transactionHash: receipt.hash
+      });
+    } else {
+      const agreement = agreements.find(a => a.id === id);
+      if (!agreement) {
+        return res.status(404).json({ error: 'Agreement not found' });
+      }
+      agreement.status = 'Active';
+      res.json({ success: true, mode: 'simulation' });
+    }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Pay rent
+app.post('/api/agreements/:id/rent', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+    const { userAddress, privateKey } = req.body;
+
+    if (!userAddress || !privateKey) {
+      return res.status(400).json({ error: 'User address and private key required' });
+    }
+
+    if (contract) {
+      const wallet = new ethers.Wallet(privateKey, provider);
+      const contractWithSigner = contract.connect(wallet);
+      const agreement = await contract.getAgreement(id);
+      const rentWei = agreement[3]; // monthlyRent
+
+      const tx = await contractWithSigner.payRent(id, { value: rentWei });
+      const receipt = await tx.wait();
+
+      res.json({
+        success: true,
+        transactionHash: receipt.hash
+      });
+    } else {
+      const agreement = agreements.find(a => a.id === id);
+      if (!agreement) {
+        return res.status(404).json({ error: 'Agreement not found' });
+      }
+      if (agreement.student.toLowerCase() !== userAddress.toLowerCase()) {
+        return res.status(403).json({ error: 'Only student can pay rent' });
+      }
+      
+      payments.push({
+        agreementId: id,
+        amount: agreement.monthlyRent,
+        timestamp: Math.floor(Date.now() / 1000),
+        paid: true
+      });
+      agreement.lastPaymentDate = Math.floor(Date.now() / 1000);
+      
+      res.json({ success: true, mode: 'simulation' });
+    }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Get payments for agreement
+app.get('/api/agreements/:id/payments', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+
+    if (contract) {
+      const paymentData = await contract.getPayments(id);
+      const paymentsList = paymentData.map(p => ({
+        agreementId: p.agreementId.toString(),
+        amount: weiToUSDC(p.amount),
+        timestamp: p.timestamp.toString(),
+        paid: p.paid
+      }));
+      res.json(paymentsList);
+    } else {
+      const agreementPayments = payments.filter(p => p.agreementId === id);
+      res.json(agreementPayments);
+    }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Cancel agreement
+app.post('/api/agreements/:id/cancel', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+    const { userAddress, privateKey } = req.body;
+
+    if (contract && userAddress && privateKey) {
+      const wallet = new ethers.Wallet(privateKey, provider);
+      const contractWithSigner = contract.connect(wallet);
+      const tx = await contractWithSigner.cancelAgreement(id);
+      const receipt = await tx.wait();
+
+      res.json({
+        success: true,
+        transactionHash: receipt.hash
+      });
+    } else {
+      const agreement = agreements.find(a => a.id === id);
+      if (!agreement) {
+        return res.status(404).json({ error: 'Agreement not found' });
+      }
+      agreement.status = 'Cancelled';
+      res.json({ success: true, mode: 'simulation' });
+    }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Complete agreement
+app.post('/api/agreements/:id/complete', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id);
+    const { userAddress, privateKey } = req.body;
+
+    if (contract && userAddress && privateKey) {
+      const wallet = new ethers.Wallet(privateKey, provider);
+      const contractWithSigner = contract.connect(wallet);
+      const tx = await contractWithSigner.completeAgreement(id);
+      const receipt = await tx.wait();
+
+      res.json({
+        success: true,
+        transactionHash: receipt.hash
+      });
+    } else {
+      const agreement = agreements.find(a => a.id === id);
+      if (!agreement) {
+        return res.status(404).json({ error: 'Agreement not found' });
+      }
+      agreement.status = 'Completed';
+      res.json({ success: true, mode: 'simulation' });
+    }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Start server
+app.listen(PORT, () => {
+  console.log(`🚀 StaySafe Backend API running on port ${PORT}`);
+  console.log(`📝 Contract address: ${contractAddress}`);
+  console.log(`🔗 Contract connected: ${contract !== null}`);
+  if (!contract) {
+    console.log('⚠️  Running in simulation mode');
+  }
+});
+
+
+================================================================================
+2. PACKAGE.JSON - Dependencies i Scripts
+================================================================================
+
+{
+  "name": "staysafe-backend",
+  "version": "1.0.0",
+  "description": "StaySafe Student Backend API with Smart Contract Integration",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js",
+    "setup": "node scripts/setup.js",
+    "compile": "hardhat compile",
+    "deploy:local": "hardhat run scripts/deploy.js --network localhost",
+    "deploy:sepolia": "hardhat run scripts/deploy.js --network sepolia",
+    "node": "hardhat node"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
+    "ethers": "^6.9.0",
+    "web3": "^4.2.0"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^4.0.0",
+    "hardhat": "^2.19.0",
+    "nodemon": "^3.0.2"
+  }
+}
+
+
+================================================================================
+3. HARDHAT.CONFIG.JS - Hardhat Konfiguracija
+================================================================================
+
+/** @type import('hardhat/config').HardhatUserConfig */
+require("@nomicfoundation/hardhat-toolbox");
+
+// Load environment variables
+require("dotenv").config();
+
+module.exports = {
+  solidity: {
+    version: "0.8.19",
+    settings: {
+      optimizer: {
+        enabled: true,
+        runs: 200
+      }
+    }
+  },
+  networks: {
+    hardhat: {
+      chainId: 1337
+    },
+    localhost: {
+      url: "http://127.0.0.1:8545",
+      chainId: 1337
+    },
+    sepolia: {
+      url: process.env.SEPOLIA_RPC_URL || "",
+      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
+      chainId: 11155111
+    }
+  },
+  paths: {
+    sources: "./contracts",
+    tests: "./test",
+    cache: "./cache",
+    artifacts: "./artifacts"
+  }
+};
+
+
+================================================================================
+4. CONTRACTS/RENTALAGREEMENT.SOL - Smart Contract
+================================================================================
+
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.19;
+
+/**
+ * @title RentalAgreement
+ * @dev Smart contract for managing rental agreements between students and landlords
+ * @notice This contract handles rental agreements with deposit escrow and monthly rent payments
+ * @notice For USDC integration, you would need to import IERC20 and use transferFrom/transfer
+ */
+contract RentalAgreement {
+    enum AgreementStatus { Pending, Active, Completed, Cancelled, Disputed }
+    
+    struct Agreement {
+        uint256 id;
+        address student;
+        address landlord;
+        uint256 monthlyRent; // in USDC (6 decimals)
+        uint256 deposit; // in USDC (6 decimals)
+        uint256 startDate;
+        uint256 endDate;
+        uint256 duration; // in months
+        AgreementStatus status;
+        bool depositPaid;
+        bool depositReturned;
+        string propertyAddress;
+        string terms; // IPFS hash or JSON string
+        uint256 createdAt;
+        uint256 lastPaymentDate;
+    }
+    
+    struct Payment {
+        uint256 agreementId;
+        uint256 amount;
+        uint256 timestamp;
+        bool paid;
+    }
+    
+    mapping(uint256 => Agreement) public agreements;
+    mapping(uint256 => Payment[]) public payments;
+    mapping(address => uint256[]) public studentAgreements;
+    mapping(address => uint256[]) public landlordAgreements;
+    
+    uint256 public agreementCounter;
+    address public owner;
+    
+    event AgreementCreated(
+        uint256 indexed agreementId,
+        address indexed student,
+        address indexed landlord,
+        uint256 monthlyRent,
+        uint256 deposit
+    );
+    
+    event DepositPaid(
+        uint256 indexed agreementId,
+        address indexed payer,
+        uint256 amount
+    );
+    
+    event RentPaid(
+        uint256 indexed agreementId,
+        uint256 paymentIndex,
+        uint256 amount,
+        uint256 timestamp
+    );
+    
+    event AgreementStatusChanged(
+        uint256 indexed agreementId,
+        AgreementStatus oldStatus,
+        AgreementStatus newStatus
+    );
+    
+    event DepositReturned(
+        uint256 indexed agreementId,
+        address indexed recipient,
+        uint256 amount
+    );
+    
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Only owner can call this function");
+        _;
+    }
+    
+    modifier onlyParties(uint256 _agreementId) {
+        Agreement storage agreement = agreements[_agreementId];
+        require(
+            msg.sender == agreement.student || msg.sender == agreement.landlord,
+            "Only student or landlord can call this function"
+        );
+        _;
+    }
+    
+    modifier validAgreement(uint256 _agreementId) {
+        require(agreements[_agreementId].id != 0, "Agreement does not exist");
+        _;
+    }
+    
+    constructor() {
+        owner = msg.sender;
+        agreementCounter = 0;
+    }
+    
+    /**
+     * @dev Create a new rental agreement
+     */
+    function createAgreement(
+        address _student,
+        address _landlord,
+        uint256 _monthlyRent,
+        uint256 _deposit,
+        uint256 _startDate,
+        uint256 _duration,
+        string memory _propertyAddress,
+        string memory _terms
+    ) external returns (uint256) {
+        require(_student != address(0), "Invalid student address");
+        require(_landlord != address(0), "Invalid landlord address");
+        require(_monthlyRent > 0, "Monthly rent must be greater than 0");
+        require(_deposit >= 0, "Deposit cannot be negative");
+        require(_duration > 0, "Duration must be greater than 0");
+        require(_startDate > block.timestamp, "Start date must be in the future");
+        
+        agreementCounter++;
+        uint256 endDate = _startDate + (_duration * 30 days);
+        
+        agreements[agreementCounter] = Agreement({
+            id: agreementCounter,
+            student: _student,
+            landlord: _landlord,
+            monthlyRent: _monthlyRent,
+            deposit: _deposit,
+            startDate: _startDate,
+            endDate: endDate,
+            duration: _duration,
+            status: AgreementStatus.Pending,
+            depositPaid: false,
+            depositReturned: false,
+            propertyAddress: _propertyAddress,
+            terms: _terms,
+            createdAt: block.timestamp,
+            lastPaymentDate: 0
+        });
+        
+        studentAgreements[_student].push(agreementCounter);
+        landlordAgreements[_landlord].push(agreementCounter);
+        
+        emit AgreementCreated(
+            agreementCounter,
+            _student,
+            _landlord,
+            _monthlyRent,
+            _deposit
+        );
+        
+        return agreementCounter;
+    }
+    
+    /**
+     * @dev Pay deposit for an agreement
+     */
+    function payDeposit(uint256 _agreementId) external payable validAgreement(_agreementId) {
+        Agreement storage agreement = agreements[_agreementId];
+        require(msg.sender == agreement.student, "Only student can pay deposit");
+        require(agreement.status == AgreementStatus.Pending, "Agreement must be pending");
+        require(!agreement.depositPaid, "Deposit already paid");
+        require(msg.value >= agreement.deposit, "Insufficient deposit amount");
+        
+        agreement.depositPaid = true;
+        
+        // Transfer deposit to contract (will be held in escrow)
+        payable(address(this)).transfer(msg.value);
+        
+        emit DepositPaid(_agreementId, msg.sender, msg.value);
+    }
+    
+    /**
+     * @dev Activate agreement after deposit is paid
+     */
+    function activateAgreement(uint256 _agreementId) external validAgreement(_agreementId) {
+        Agreement storage agreement = agreements[_agreementId];
+        require(
+            msg.sender == agreement.landlord || msg.sender == agreement.student,
+            "Only parties can activate"
+        );
+        require(agreement.status == AgreementStatus.Pending, "Agreement must be pending");
+        require(agreement.depositPaid, "Deposit must be paid first");
+        require(block.timestamp >= agreement.startDate, "Start date not reached");
+        
+        AgreementStatus oldStatus = agreement.status;
+        agreement.status = AgreementStatus.Active;
+        
+        emit AgreementStatusChanged(_agreementId, oldStatus, AgreementStatus.Active);
+    }
+    
+    /**
+     * @dev Pay monthly rent
+     */
+    function payRent(uint256 _agreementId) external payable validAgreement(_agreementId) {
+        Agreement storage agreement = agreements[_agreementId];
+        require(msg.sender == agreement.student, "Only student can pay rent");
+        require(agreement.status == AgreementStatus.Active, "Agreement must be active");
+        require(block.timestamp >= agreement.startDate, "Agreement not started yet");
+        require(block.timestamp <= agreement.endDate, "Agreement has ended");
+        require(msg.value >= agreement.monthlyRent, "Insufficient rent amount");
+        
+        // Transfer rent to landlord
+        payable(agreement.landlord).transfer(msg.value);
+        
+        Payment memory payment = Payment({
+            agreementId: _agreementId,
+            amount: msg.value,
+            timestamp: block.timestamp,
+            paid: true
+        });
+        
+        payments[_agreementId].push(payment);
+        agreement.lastPaymentDate = block.timestamp;
+        
+        emit RentPaid(_agreementId, payments[_agreementId].length - 1, msg.value, block.timestamp);
+    }
+    
+    /**
+     * @dev Return deposit to student (called by landlord)
+     */
+    function returnDeposit(uint256 _agreementId) external validAgreement(_agreementId) {
+        Agreement storage agreement = agreements[_agreementId];
+        require(msg.sender == agreement.landlord, "Only landlord can return deposit");
+        require(agreement.depositPaid, "Deposit must be paid");
+        require(!agreement.depositReturned, "Deposit already returned");
+        require(
+            agreement.status == AgreementStatus.Completed || 
+            agreement.status == AgreementStatus.Cancelled,
+            "Agreement must be completed or cancelled"
+        );
+        
+        agreement.depositReturned = true;
+        payable(agreement.student).transfer(agreement.deposit);
+        
+        emit DepositReturned(_agreementId, agreement.student, agreement.deposit);
+    }
+    
+    /**
+     * @dev Cancel agreement (both parties must agree or after dispute resolution)
+     */
+    function cancelAgreement(uint256 _agreementId) external validAgreement(_agreementId) {
+        Agreement storage agreement = agreements[_agreementId];
+        require(
+            msg.sender == agreement.student || msg.sender == agreement.landlord,
+            "Only parties can cancel"
+        );
+        require(
+            agreement.status == AgreementStatus.Pending || 
+            agreement.status == AgreementStatus.Active,
+            "Cannot cancel in current status"
+        );
+        
+        AgreementStatus oldStatus = agreement.status;
+        agreement.status = AgreementStatus.Cancelled;
+        
+        // If deposit was paid and agreement was active, return it
+        if (agreement.depositPaid && !agreement.depositReturned && oldStatus == AgreementStatus.Active) {
+            agreement.depositReturned = true;
+            payable(agreement.student).transfer(agreement.deposit);
+        }
+        
+        emit AgreementStatusChanged(_agreementId, oldStatus, AgreementStatus.Cancelled);
+    }
+    
+    /**
+     * @dev Mark agreement as completed
+     */
+    function completeAgreement(uint256 _agreementId) external validAgreement(_agreementId) {
+        Agreement storage agreement = agreements[_agreementId];
+        require(
+            msg.sender == agreement.student || msg.sender == agreement.landlord,
+            "Only parties can complete"
+        );
+        require(agreement.status == AgreementStatus.Active, "Agreement must be active");
+        require(block.timestamp >= agreement.endDate, "Agreement period not ended");
+        
+        AgreementStatus oldStatus = agreement.status;
+        agreement.status = AgreementStatus.Completed;
+        
+        emit AgreementStatusChanged(_agreementId, oldStatus, AgreementStatus.Completed);
+    }
+    
+    /**
+     * @dev Get agreement details
+     */
+    function getAgreement(uint256 _agreementId) external view validAgreement(_agreementId) returns (
+        uint256 id,
+        address student,
+        address landlord,
+        uint256 monthlyRent,
+        uint256 deposit,
+        uint256 startDate,
+        uint256 endDate,
+        uint256 duration,
+        AgreementStatus status,
+        bool depositPaid,
+        bool depositReturned,
+        string memory propertyAddress,
+        string memory terms,
+        uint256 createdAt,
+        uint256 lastPaymentDate
+    ) {
+        Agreement storage agreement = agreements[_agreementId];
+        return (
+            agreement.id,
+            agreement.student,
+            agreement.landlord,
+            agreement.monthlyRent,
+            agreement.deposit,
+            agreement.startDate,
+            agreement.endDate,
+            agreement.duration,
+            agreement.status,
+            agreement.depositPaid,
+            agreement.depositReturned,
+            agreement.propertyAddress,
+            agreement.terms,
+            agreement.createdAt,
+            agreement.lastPaymentDate
+        );
+    }
+    
+    /**
+     * @dev Get all payments for an agreement
+     */
+    function getPayments(uint256 _agreementId) external view validAgreement(_agreementId) returns (Payment[] memory) {
+        return payments[_agreementId];
+    }
+    
+    /**
+     * @dev Get agreements for a student
+     */
+    function getStudentAgreements(address _student) external view returns (uint256[] memory) {
+        return studentAgreements[_student];
+    }
+    
+    /**
+     * @dev Get agreements for a landlord
+     */
+    function getLandlordAgreements(address _landlord) external view returns (uint256[] memory) {
+        return landlordAgreements[_landlord];
+    }
+    
+    /**
+     * @dev Get contract balance
+     */
+    function getContractBalance() external view returns (uint256) {
+        return address(this).balance;
+    }
+}
+
+
+================================================================================
+5. SCRIPTS/DEPLOY.JS - Deployment Script
+================================================================================
+
+const hre = require("hardhat");
+
+async function main() {
+  console.log("Deploying RentalAgreement contract...");
+
+  const RentalAgreement = await hre.ethers.getContractFactory("RentalAgreement");
+  const rentalAgreement = await RentalAgreement.deploy();
+
+  await rentalAgreement.waitForDeployment();
+
+  const address = await rentalAgreement.getAddress();
+  console.log("✅ RentalAgreement deployed to:", address);
+  console.log("\n📝 Add this to your .env file:");
+  console.log(`CONTRACT_ADDRESS=${address}`);
+  console.log("\n🔗 Network:", hre.network.name);
+  
+  return address;
+}
+
+main()
+  .then(() => process.exit(0))
+  .catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+
+
+================================================================================
+6. SCRIPTS/SETUP.JS - Setup Script
+================================================================================
+
+#!/usr/bin/env node
+
+/**
+ * Setup script for StaySafe Backend
+ * This script helps set up the development environment
+ */
+
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const envExample = `# Server Configuration
+PORT=3001
+
+# Blockchain Configuration
+RPC_URL=http://localhost:8545
+CONTRACT_ADDRESS=0x0000000000000000000000000000000000000000
+
+# For Hardhat deployment (optional)
+PRIVATE_KEY=your_private_key_here
+SEPOLIA_RPC_URL=https://sepolia.infura.io/v3/your_infura_key
+
+# Frontend URL (for CORS)
+FRONTEND_URL=http://localhost:5173
+`;
+
+function setup() {
+  console.log('🚀 Setting up StaySafe Backend...\n');
+
+  const envPath = path.join(__dirname, '..', '.env');
+
+  // Check if .env already exists
+  if (fs.existsSync(envPath)) {
+    console.log('⚠️  .env file already exists. Skipping...\n');
+  } else {
+    // Create .env from example
+    fs.writeFileSync(envPath, envExample);
+    console.log('✅ Created .env file\n');
+  }
+
+  console.log('📝 Next steps:');
+  console.log('1. Edit .env file with your configuration');
+  console.log('2. Run: npm install');
+  console.log('3. Run: npm run dev');
+  console.log('\n💡 For blockchain integration:');
+  console.log('1. Run: npm run node (in one terminal)');
+  console.log('2. Run: npm run deploy:local (in another terminal)');
+  console.log('3. Update CONTRACT_ADDRESS in .env\n');
+}
+
+setup();
+
+
+================================================================================
+7. README.MD - Dokumentacija
+================================================================================
+
+# StaySafe Student Backend API
+
+Backend API server za StaySafe Student aplikaciju sa integracijom pametnih ugovora na blockchainu.
+
+## 🚀 Brzi Start
+
+### 1. Instalacija
+
+```bash
+cd backend
+npm install
+```
+
+### 2. Konfiguracija
+
+Kreirajte `.env` fajl u root direktoriju backend foldera:
+
+```env
+PORT=3001
+RPC_URL=http://localhost:8545
+CONTRACT_ADDRESS=0x0000000000000000000000000000000000000000
+FRONTEND_URL=http://localhost:5173
+```
+
+### 3. Pokretanje
+
+#### Development mode (sa auto-reload):
+```bash
+npm run dev
+```
+
+#### Production mode:
+```bash
+npm start
+```
+
+## 📋 Smart Contract Deployment
+
+### Lokalni Hardhat Node
+
+1. **Pokrenite Hardhat node:**
+```bash
+npm run node
+```
+
+2. **U novom terminalu, deployajte contract:**
+```bash
+npm run deploy:local
+```
+
+3. **Kopirajte contract adresu u `.env` fajl:**
+```env
+CONTRACT_ADDRESS=0x5FbDB2315678afecb367f032d93F642f64180aa3
+RPC_URL=http://localhost:8545
+```
+
+### Sepolia Testnet
+
+1. **Dodajte u `.env`:**
+```env
+SEPOLIA_RPC_URL=https://sepolia.infura.io/v3/YOUR_INFURA_KEY
+PRIVATE_KEY=your_private_key_here
+```
+
+2. **Deployajte:**
+```bash
+npm run deploy:sepolia
+```
+
+## 🔌 API Endpoints
+
+### Health Check
+- `GET /api/health` - Provjera statusa servera i blockchain konekcije
+
+### Contract Info
+- `GET /api/contract/info` - Informacije o smart contractu
+
+### Agreements
+- `POST /api/agreements` - Kreiraj novi ugovor
+  ```json
+  {
+    "student": "0x...",
+    "landlord": "0x...",
+    "monthlyRent": 500,
+    "deposit": 1000,
+    "startDate": "2024-02-01",
+    "duration": 12,
+    "propertyAddress": "Zagreb, Centar, Ilica 15",
+    "terms": "Optional terms..."
+  }
+  ```
+
+- `GET /api/agreements/:id` - Dohvati ugovor po ID-u
+- `GET /api/agreements/user/:address` - Dohvati sve ugovore za korisnika
+- `POST /api/agreements/:id/deposit` - Plati depozit
+- `POST /api/agreements/:id/activate` - Aktiviraj ugovor
+- `POST /api/agreements/:id/rent` - Plati najamninu
+- `GET /api/agreements/:id/payments` - Dohvati sva plaćanja za ugovor
+- `POST /api/agreements/:id/cancel` - Otkaži ugovor
+- `POST /api/agreements/:id/complete` - Završi ugovor
+
+## 🧪 Simulation Mode
+
+Ako contract nije deployan ili RPC nije dostupan, backend automatski prelazi u **simulation mode** gdje sve funkcionalnosti rade u memoriji. Ovo je korisno za development i testiranje bez potrebe za blockchain mrežom.
+
+## 📝 Smart Contract
+
+Smart contract se nalazi u `contracts/RentalAgreement.sol`. 
+
+### Funkcionalnosti:
+- ✅ Kreiranje ugovora između studenta i najmodavca
+- ✅ Escrow depozit (depozit se drži u contractu)
+- ✅ Mjesečna plaćanja najamninu
+- ✅ Aktivacija ugovora nakon plaćanja depozita
+- ✅ Otkazivanje ugovora
+- ✅ Završetak ugovora i vraćanje depozita
+- ✅ Praćenje svih plaćanja
+
+### Statusi ugovora:
+- `Pending` - Ugovor kreiran, čeka plaćanje depozita
+- `Active` - Ugovor aktivan, traje najam
+- `Completed` - Ugovor završen
+- `Cancelled` - Ugovor otkazan
+- `Disputed` - Ugovor u sporu (za buduće)
+
+## ⚠️ Napomene o Sigurnosti
+
+- **U production okruženju, private keys NIKADA ne bi trebale biti poslane preko API-ja**
+- Umjesto toga, koristite wallet provider (MetaMask, WalletConnect, Paycek SDK, itd.) za potpisivanje transakcija
+- Trenutna implementacija koristi private key u request body-u samo za development/testing
+- Za production, implementirajte wallet signing na frontendu
+
+## 🔧 Hardhat Komande
+
+```bash
+# Kompajliraj contract
+npm run compile
+
+# Pokreni lokalni node
+npm run node
+
+# Deploy na lokalni node
+npm run deploy:local
+
+# Deploy na Sepolia testnet
+npm run deploy:sepolia
+```
+
+## 📦 Dependencies
+
+- **express** - Web server framework
+- **ethers** - Ethereum library za interakciju s blockchainom
+- **cors** - Cross-Origin Resource Sharing
+- **dotenv** - Environment variables
+- **hardhat** - Development environment za Ethereum
+
+## 🐛 Troubleshooting
+
+### Problem: "Could not connect to blockchain provider"
+**Rješenje:** Backend će automatski preći u simulation mode. Za pravu blockchain integraciju, pokrenite Hardhat node ili postavite RPC_URL.
+
+### Problem: "Contract not initialized"
+**Rješenje:** Deployajte contract i postavite CONTRACT_ADDRESS u `.env` fajlu.
+
+### Problem: CORS errors
+**Rješenje:** Provjerite da je FRONTEND_URL ispravno postavljen u `.env` fajlu.
+
+
+================================================================================
+                          KRAJ DOKUMENTA
+================================================================================
+
